@@ -155,19 +155,29 @@ const uid=()=>(crypto.randomUUID?crypto.randomUUID():Date.now()+"-"+Math.random(
 const fmt=s=>{s=Math.max(0,s|0);return (s/60|0)+":"+String(s%60).padStart(2,"0")};
 function toast(m){const t=$("#toast");t.textContent=m;t.hidden=false;clearTimeout(toast.h);toast.h=setTimeout(()=>t.hidden=true,2200)}
 /* stockage */
-const openDb=()=>new Promise((ok,ko)=>{const r=indexedDB.open("ma-musique",1);r.onupgradeneeded=()=>{r.result.createObjectStore("tracks",{keyPath:"id"});r.result.createObjectStore("lists",{keyPath:"id"})};r.onsuccess=()=>ok(r.result);r.onerror=()=>ko(r.error)});
+const openDb=()=>new Promise((ok,ko)=>{const r=indexedDB.open("ma-musique",2);r.onupgradeneeded=()=>{const d=r.result;["tracks","lists","blobs"].forEach(n=>{if(!d.objectStoreNames.contains(n))d.createObjectStore(n,{keyPath:"id"})})};r.onsuccess=()=>ok(r.result);r.onerror=()=>ko(r.error)});
 let pend=0,fail="",home={r:[],f:[]};
 function setSave(){const b=$("#savebtn");if(!b)return;b.classList.toggle("busy",pend>0);b.classList.toggle("err",pend===0&&!!fail);b.setAttribute("aria-label",pend?"Enregistrement en cours":fail?"Erreur d’enregistrement, touche pour réessayer":"Tout est enregistré")}
-function tx(s,fn){return new Promise(res=>{if(!db){fail="stockage indisponible";setSave();return res(false)}
- let d=false;const fin=(ok,t)=>{if(d)return;d=true;pend--;if(!ok){fail=(t&&t.error&&t.error.name)||"erreur";toast("Non enregistré ("+fail+")")}setSave();res(ok)};
+function tx(s,fn,q){return new Promise(res=>{if(!db){fail="stockage indisponible";setSave();return res(false)}
+ let d=false;const fin=(ok,t)=>{if(d)return;d=true;pend--;if(!ok&&!q){fail=(t&&t.error&&t.error.name)||"erreur";toast("Non enregistré ("+fail+")")}setSave();res(ok)};
  pend++;setSave();try{const t=db.transaction(s,"readwrite");fn(t.objectStore(s));t.oncomplete=()=>fin(true,t);t.onabort=()=>fin(false,t)}catch(e){fin(false,{error:e})}})}
-const put=(s,v)=>tx(s,o=>o.put(v));
+const put=(s,v,q)=>tx(s,o=>o.put(v),q);
 const rm=(s,id)=>tx(s,o=>o.delete(id));
+/* audio séparé des infos : modifier un nom ne réécrit plus le fichier audio */
+const B=new Map(),inB=new Set();
+const meta=t=>{const m={...t};if(inB.has(t.id))delete m.blob;return m};
+const putT=(t,q)=>put("tracks",meta(t),q);
+const fresh=async b=>new Blob([await b.arrayBuffer()],{type:b.type||"audio/mpeg"});
+const putB=async(t,q)=>{let b=t.blob;try{b=await fresh(b)}catch(e){}const ok=await put("blobs",{id:t.id,blob:b},q);if(ok)inB.add(t.id);return ok};
+async function migrate(){for(const t of tracks){if(inB.has(t.id)||!t.blob)continue;if(await putB(t,1))await putT(t,1)}}
 const diff=(a,b)=>!b||["title","artist","album","fav","cover","added"].some(k=>(a[k]||"")!==(b[k]||""));
 async function saveAll(){if(!db)return toast("Stockage indisponible sur ce navigateur");
- keep();const inDb=new Map((await all("tracks")).map(t=>[t.id,t]));
- const r=await Promise.all([...tracks.filter(t=>diff(t,inDb.get(t.id))).map(t=>put("tracks",t)),...lists.map(l=>put("lists",l))]);
- if(!r.every(Boolean))return;fail="";setSave();
+ keep();let okAll=true;
+ for(const t of tracks){if(!inB.has(t.id)&&t.blob&&!(await putB(t)))okAll=false}
+ const inDb=new Map((await all("tracks")).map(t=>[t.id,t]));
+ const need=t=>{const b=inDb.get(t.id);return diff(t,b)||(inB.has(t.id)&&b&&b.blob)};
+ const r=await Promise.all([...tracks.filter(need).map(t=>putT(t)),...lists.map(l=>put("lists",l))]);
+ if(!okAll||!r.every(Boolean))return;fail="";setSave();
  toast("Enregistré : "+tracks.length+" titre"+(tracks.length>1?"s":"")+", "+lists.length+" playlist"+(lists.length>1?"s":""))}
 const card=(t,i,g)=>`<button class="card" data-act="playh" data-g="${g}" data-i="${i}"><img src="${art(t)}" alt=""><div><b>${esc(t.title)}</b><span>${esc(t.artist||t.album||"Artiste inconnu")}</span></div></button>`;
 const all=s=>new Promise(ok=>{try{const q=db.transaction(s).objectStore(s).getAll();q.onsuccess=()=>ok(q.result);q.onerror=()=>ok([])}catch(e){ok([])}});
@@ -222,13 +232,13 @@ document.addEventListener("click",async e=>{
  const el=e.target.closest("[data-act]");if(!el)return;const a=el.dataset.act,id=el.dataset.id,t=byId(id||sheetId);
  if(a==="tab"){view={tab:el.dataset.tab,open:null};render()}
  else if(a==="play"){play(shown,+el.dataset.i);openFull()}
- else if(a==="fav"&&t){t.fav=!t.fav;put("tracks",t);render()}
- else if(a==="favs"&&t){t.fav=!t.fav;put("tracks",t);render();renderSheet()}
+ else if(a==="fav"&&t){t.fav=!t.fav;putT(t);render()}
+ else if(a==="favs"&&t){t.fav=!t.fav;putT(t);render();renderSheet()}
  else if(a==="more"){sheetId=id;renderSheet()}
  else if(a==="now"){sheetId=curId;renderSheet()}
  else if(a==="full")openFull();
  else if(a==="fold")foldFull();
- else if(a==="ffav"){const c=byId(curId);if(c){c.fav=!c.fav;put("tracks",c);render()}}
+ else if(a==="ffav"){const c=byId(curId);if(c){c.fav=!c.fav;putT(c);render()}}
  else if(a==="close"){sheetId=null;renderSheet()}
  else if(a==="cover")$("#cv").click();
  else if(a==="tog"&&t){const l=lists.find(x=>x.id===el.dataset.l);l.ids=l.ids.includes(t.id)?l.ids.filter(x=>x!==t.id):[...l.ids,t.id];put("lists",l);renderSheet();render()}
@@ -237,7 +247,7 @@ document.addEventListener("click",async e=>{
  else if(a==="backl"){view.open=null;render()}
  else if(a==="playall"&&shown.length)play(shown,0);
  else if(a==="dell"){lists=lists.filter(x=>x.id!==el.dataset.l);rm("lists",el.dataset.l);view.open=null;render();toast("Playlist supprimée")}
- else if(a==="delt"&&t){tracks=tracks.filter(x=>x.id!==t.id);rm("tracks",t.id);lists.forEach(l=>{if(l.ids.includes(t.id)){l.ids=l.ids.filter(x=>x!==t.id);put("lists",l)}});
+ else if(a==="delt"&&t){tracks=tracks.filter(x=>x.id!==t.id);rm("tracks",t.id);rm("blobs",t.id);inB.delete(t.id);B.delete(t.id);lists.forEach(l=>{if(l.ids.includes(t.id)){l.ids=l.ids.filter(x=>x!==t.id);put("lists",l)}});
   if(curId===t.id){audio.pause();audio.removeAttribute("src");queue=[];qi=-1;curId=null}else{queue=queue.filter(x=>x!==t.id);qi=queue.indexOf(curId)}
   sheetId=null;renderSheet();info();render();toast("Titre supprimé")}
  else if(a==="prev")step(-1);else if(a==="next")step(1);
@@ -245,13 +255,13 @@ document.addEventListener("click",async e=>{
  else if(a==="playh"){play(home[el.dataset.g],+el.dataset.i);openFull()}
  else if(a==="save")saveAll();
 });
-document.addEventListener("change",e=>{const f=e.target.dataset.f,t=byId(sheetId);if(!f||!t)return;const v=e.target.value.trim();if(f==="title"&&!v){e.target.value=t.title;return}t[f]=v;put("tracks",t);info();render()});
-$("#add").onchange=async e=>{const fs=[...e.target.files];keep();const ps=[];let n=0;
+document.addEventListener("change",e=>{const f=e.target.dataset.f,t=byId(sheetId);if(!f||!t)return;const v=e.target.value.trim();if(f==="title"&&!v){e.target.value=t.title;return}t[f]=v;putT(t);info();render()});
+$("#add").onchange=async e=>{const fs=[...e.target.files];keep();const ps=[];let n=0,chain=Promise.resolve();
  for(const f of fs){let name=f.name.replace(/\.[^.]+$/,"").replace(/_/g," "),artist="",m=name.match(/^(.+?)\s+-\s+(.+)$/);if(m){artist=m[1];name=m[2]}
-  const t={id:uid(),title:name,artist,album:"",fav:false,cover:"",blob:f,added:Date.now()+n};tracks.push(t);ps.push(put("tracks",t));n++}
+  const t={id:uid(),title:name,artist,album:"",fav:false,cover:"",blob:f,added:Date.now()+n};tracks.push(t);chain=chain.then(()=>putB(t)).then(ok=>ok&&putT(t));ps.push(chain);n++}
  e.target.value="";render();if(n){toast(n+" titre"+(n>1?"s":"")+" ajouté"+(n>1?"s":"")+"…");const r=await Promise.all(ps);if(r.every(Boolean))toast(n+" titre"+(n>1?"s":"")+" enregistré"+(n>1?"s":""))}};
 $("#cv").onchange=async e=>{const f=e.target.files[0],t=byId(sheetId);e.target.value="";if(!f||!t)return;
- try{const c=await toCover(f);tracks.forEach(x=>{if(x.id===t.id||(t.album&&x.album===t.album)){x.cover=c;put("tracks",x)}});renderSheet();info();render();toast("Pochette mise à jour")}catch(err){toast("Image illisible, essaie un autre fichier")}};
+ try{const c=await toCover(f);tracks.forEach(x=>{if(x.id===t.id||(t.album&&x.album===t.album)){x.cover=c;putT(x)}});renderSheet();info();render();toast("Pochette mise à jour")}catch(err){toast("Image illisible, essaie un autre fichier")}};
 const SV=p=>`<svg viewBox='0 0 24 24' width='1em' height='1em' fill='currentColor' aria-hidden='true'>${p}</svg>`;
 const ST=`fill='none' stroke='currentColor' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'`;
 const HP=`M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.5A4 4 0 0 1 19 10c0 5.6-7 10-7 10z`;
@@ -265,5 +275,5 @@ f.addEventListener("touchmove",e=>{if(y0===null)return;dy=Math.max(0,e.touches[0
 f.addEventListener("touchend",end);f.addEventListener("touchcancel",end)})();
 const keep=()=>{try{navigator.storage&&navigator.storage.persist&&navigator.storage.persist()}catch(e){}};
 keep();
-(async()=>{try{db=await openDb();tracks=await all("tracks");lists=await all("lists")}catch(e){fail="stockage indisponible"}render();setSave()})();
+(async()=>{try{db=await openDb();tracks=await all("tracks");lists=await all("lists");(await all("blobs")).forEach(x=>{inB.add(x.id);B.set(x.id,x.blob)});tracks.forEach(t=>{if(B.has(t.id))t.blob=B.get(t.id)})}catch(e){fail="stockage indisponible"}render();setSave();migrate()})();
 </script></body></html>
